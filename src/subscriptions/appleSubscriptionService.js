@@ -6,6 +6,7 @@ import {
   VerificationStatus,
 } from "@apple/app-store-server-library";
 
+import * as POLICY from "../config/policy.js";
 import { getAppleRuntime } from "./appleConfig.js";
 import {
   AppleSubscriptionOwnershipError,
@@ -20,6 +21,7 @@ import {
 } from "./appleSubscriptionStore.js";
 import { getPlanByProductId } from "./planCatalog.js";
 import { acquireKeyedLock } from "../utils/keyedLock.js";
+import { withTimeout } from "../utils/timeout.js";
 
 const VERIFY_SOURCES = new Set([
   "purchase",
@@ -31,6 +33,12 @@ const MAX_EVIDENCE_ITEMS = 20;
 const MAX_STATUS_CHAINS = 10;
 const MAX_JWS_LENGTH = 64 * 1024;
 const VALID_STATUSES = new Set(Object.values(Status).filter(Number.isInteger));
+const ACCEPTED_APPLE_CLAIM_OUTCOMES = new Set([
+  "owner",
+  "adopt",
+  "first_claim",
+  "sandbox_orphan_claim",
+]);
 
 export class AppleSubscriptionError extends Error {
   constructor(code, message, { status = 400, cause, details } = {}) {
@@ -115,11 +123,21 @@ async function verifyInAnyEnvironment(runtime, method, signedData) {
   for (const environment of runtime.environments) {
     const verifier = runtime.verifiers.get(environment);
     try {
-      const decoded = await verifier[method](signedData);
+      const decoded = await withTimeout(
+        verifier[method](signedData),
+        {
+          timeoutMs: POLICY.APPLE_SIGNATURE_TIMEOUT_MS,
+          code: "APPLE_SIGNATURE_TIMEOUT",
+          message: "Apple signature verification timed out.",
+        }
+      );
       return { environment, decoded, verifier };
     } catch (error) {
       lastError = error;
-      if (error?.status === VerificationStatus.RETRYABLE_VERIFICATION_FAILURE) {
+      if (
+        error?.status === VerificationStatus.RETRYABLE_VERIFICATION_FAILURE ||
+        error?.code === "APPLE_SIGNATURE_TIMEOUT"
+      ) {
         retryableError ||= error;
       }
     }
@@ -207,18 +225,35 @@ function requireTransactionFields(transaction, environment) {
  */
 async function resolveAppleChainClaim(
   db,
-  { uid, accountToken, environment, transaction }
+  {
+    uid,
+    accountToken,
+    environment,
+    transaction,
+    allowSandboxOrphanClaim = false,
+  }
 ) {
   const state = await getAppleChainClaimState(db, {
     environment,
     originalTransactionId: transaction.originalTransactionId,
   });
-  return classifyAppleChainClaim({
+  const outcome = classifyAppleChainClaim({
     state,
     uid,
     transactionToken: transaction.appAccountToken,
     accountToken,
+    allowSandboxOrphanClaim:
+      allowSandboxOrphanClaim === true &&
+      environment === Environment.SANDBOX,
   });
+
+  if (outcome !== "sandbox_orphan_claim") return outcome;
+
+  const tokenOwner = await findUserByAppleAccountToken(
+    db,
+    transaction.appAccountToken
+  );
+  return tokenOwner ? "mismatch" : "sandbox_orphan_claim";
 }
 
 function requireClaimAllowed(outcome) {
@@ -228,6 +263,13 @@ function requireClaimAllowed(outcome) {
       "APPLE_PURCHASE_ACCOUNT_MISMATCH",
       "This purchase was not created for the signed-in account.",
       409
+    );
+  }
+  if (!ACCEPTED_APPLE_CLAIM_OUTCOMES.has(outcome)) {
+    fail(
+      "APPLE_OWNERSHIP_UNRESOLVED",
+      "Apple subscription ownership could not be determined.",
+      500
     );
   }
 }
@@ -324,7 +366,6 @@ async function fetchAndPersistCurrentStatus(
   db,
   {
     uid,
-    appAccountToken,
     environment,
     transactionId,
     originalTransactionId,
@@ -385,12 +426,6 @@ async function fetchAndPersistCurrentStatus(
       }
 
       requireTransactionFields(transaction, environment);
-      if (
-        transaction.appAccountToken.toLowerCase() !==
-        appAccountToken.toLowerCase()
-      ) {
-        continue;
-      }
       if (transaction.originalTransactionId !== originalTransactionId) {
         continue;
       }
@@ -475,7 +510,13 @@ function throwAllEvidenceRejected(failures) {
 
 export async function verifyAppleEvidenceForUser(
   db,
-  { uid, appAccountToken, body, runtime = getAppleRuntime() }
+  {
+    uid,
+    appAccountToken,
+    body,
+    runtime = getAppleRuntime(),
+    allowSandboxOrphanClaim = POLICY.APPLE_ALLOW_SANDBOX_ORPHAN_CLAIM,
+  }
 ) {
   if (!uid || !appAccountToken) {
     fail(
@@ -509,6 +550,7 @@ export async function verifyAppleEvidenceForUser(
             accountToken: appAccountToken,
             environment: result.environment,
             transaction: result.decoded,
+            allowSandboxOrphanClaim,
           })
         );
       }
@@ -553,25 +595,55 @@ export async function verifyAppleEvidenceForUser(
     uniqueChains.set(key, { representative: item, items: [item] });
   }
 
+  let statusRefreshPending = false;
   const acceptedTransactionIds = new Set();
   for (const chain of uniqueChains.values()) {
     const item = chain.representative;
     try {
       await fetchAndPersistCurrentStatus(db, {
         uid,
-        appAccountToken,
         environment: item.environment,
         transactionId: item.transaction.transactionId,
         originalTransactionId: item.transaction.originalTransactionId,
         runtime,
       });
-      for (const accepted of chain.items) {
-        acceptedTransactionIds.add(accepted.transaction.transactionId);
-      }
     } catch (error) {
-      for (const rejected of chain.items) {
-        failures.push(rejectedEvidence(rejected.index, error));
+      const statusTemporarilyUnavailable =
+        error instanceof AppleSubscriptionError &&
+        error.code === "APPLE_STATUS_UNAVAILABLE";
+
+      if (!statusTemporarilyUnavailable) {
+        for (const rejected of chain.items) {
+          failures.push(rejectedEvidence(rejected.index, error));
+        }
+        continue;
       }
+
+      // The signed transaction already proves the purchase. Keep access when
+      // Apple's supplementary status endpoint is unavailable, then retry the
+      // status refresh the next time the app checks its entitlement.
+      try {
+        await saveVerifiedAppleState(
+          db,
+          recordFromApple({
+            uid,
+            environment: item.environment,
+            status: null,
+            transaction: item.transaction,
+            renewal: item.renewal,
+          })
+        );
+        statusRefreshPending = true;
+      } catch (saveError) {
+        for (const rejected of chain.items) {
+          failures.push(rejectedEvidence(rejected.index, saveError));
+        }
+        continue;
+      }
+    }
+
+    for (const accepted of chain.items) {
+      acceptedTransactionIds.add(accepted.transaction.transactionId);
     }
   }
 
@@ -586,12 +658,13 @@ export async function verifyAppleEvidenceForUser(
     acceptedTransactionIds: [...acceptedTransactionIds],
     rejected,
     rejectedCount: rejected.length,
+    statusRefreshPending,
   };
 }
 
 export async function refreshAppleSubscriptionForUser(
   db,
-  { uid, appAccountToken, runtime = getAppleRuntime() }
+  { uid, runtime = getAppleRuntime() }
 ) {
   // An account can own more than one chain (an adopted chain plus a later
   // purchase, or two products), and only re-querying the newest leaves the
@@ -605,7 +678,6 @@ export async function refreshAppleSubscriptionForUser(
     try {
       await fetchAndPersistCurrentStatus(db, {
         uid,
-        appAccountToken,
         environment: target.environment,
         transactionId: target.latest_transaction_id,
         originalTransactionId: target.original_transaction_id,

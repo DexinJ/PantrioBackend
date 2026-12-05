@@ -242,6 +242,10 @@ export async function getAppleChainClaimState(
  *                 cascaded away but the ownership row remains); take it over.
  * - `first_claim` no ownership row at all, and the transaction was bought with
  *                 this account's token.
+ * - `sandbox_orphan_claim` a verified Sandbox transaction has no current owner
+ *                 or ownership record, and its original account token no
+ *                 longer belongs to an account. Callers must additionally
+ *                 require the sandbox recovery flag and no live token owner.
  * - `mismatch`    no ownership row, and the transaction belongs to someone else.
  */
 export function classifyAppleChainClaim({
@@ -249,15 +253,27 @@ export function classifyAppleChainClaim({
   uid,
   transactionToken,
   accountToken,
+  allowSandboxOrphanClaim = false,
 }) {
   const ownerUid = state?.ownerUid ?? null;
+  const transactionUid = state?.transactionUid ?? null;
+
   if (ownerUid === uid) return "owner";
   if (ownerUid) return "conflict";
+
+  // Never accept a transaction row that already belongs to another account.
+  if (transactionUid && transactionUid !== uid) return "conflict";
+  if (transactionUid === uid) return "owner";
+
   if (state?.ownershipToken) return "adopt";
-  return String(transactionToken || "").toLowerCase() ===
-    String(accountToken || "").toLowerCase()
-    ? "first_claim"
-    : "mismatch";
+
+  const tokenMatches =
+    String(transactionToken || "").toLowerCase() ===
+    String(accountToken || "").toLowerCase();
+
+  if (tokenMatches) return "first_claim";
+  if (allowSandboxOrphanClaim === true) return "sandbox_orphan_claim";
+  return "mismatch";
 }
 
 function assertAppleOwnershipState(existing, record) {

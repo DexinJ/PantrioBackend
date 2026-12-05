@@ -46,6 +46,7 @@ Claim rules are chain-based, not token-based
 | `apple_subscriptions` row owned by another live account | `409 APPLE_PURCHASE_ACCOUNT_CONFLICT` |
 | No subscription row, ownership record exists | Adopt - the previous owner's account was deleted |
 | No subscription row, no ownership record | First claim; requires the transaction's `appAccountToken` to match the account |
+| Sandbox chain with no owner and no current token owner | Recover only when `APPLE_ALLOW_SANDBOX_ORPHAN_CLAIM=true` |
 
 Deleting an app account cascades its `apple_subscriptions` and
 `apple_transactions` rows, which is what releases its chains for adoption. A
@@ -60,6 +61,13 @@ Sharing disabled for these products unless a separate family entitlement policy
 is implemented. Because the transaction token is the only first-claim proof, an
 account can never absorb a chain that a live account already owns - that remains
 a deliberate support operation rather than a self-service path.
+
+The Sandbox-only orphan recovery exists for TestFlight histories created before
+the persistent database was enabled. It accepts an Apple-verified transaction
+only when the environment is Sandbox, no subscription or transaction row owns
+the chain, and the original transaction token no longer maps to any current
+account. It never relaxes Production token matching and must be disabled once
+Review and Sandbox migration are complete.
 
 `POST /api/subscriptions/apple/refresh` requeries every chain the authenticated
 user owns (an account can hold more than one, for example an adopted chain plus
@@ -90,6 +98,7 @@ APPLE_IAP_PRIVATE_KEY_BASE64=<base64 p8 contents>
 APPLE_ROOT_CERTIFICATES_BASE64_JSON=["<base64 DER Apple root>"]
 APPLE_ALLOWED_ENVIRONMENTS=Production
 APPLE_ALLOW_SANDBOX_IN_PRODUCTION=false
+APPLE_ALLOW_SANDBOX_ORPHAN_CLAIM=false
 ```
 
 The default allowed environment is `Sandbox` outside production and
@@ -107,6 +116,9 @@ and certificates in
 deployment secrets, never in the repository or mobile bundle.
 `APPLE_IAP_PRIVATE_KEY` and comma-separated
 `APPLE_ROOT_CERTIFICATE_PATHS` are also supported for local development.
+The App Store Server API client aborts an unresponsive request, including a
+stalled response body, after eight seconds. Subscription routes have an
+18-second outer deadline so their concurrency slots cannot remain occupied.
 
 ## Sign in with Apple account-deletion revocation
 

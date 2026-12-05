@@ -25,6 +25,7 @@ import {
   isTermsAccepted,
 } from "../legal/termsPolicy.js";
 import {
+  APPLE_VERIFICATION_DEADLINE_MS,
   BYO_CLIENT_HELPERS,
   MAX_CHAT_MESSAGES,
   MAX_CHAT_PAYLOAD_DEPTH,
@@ -133,6 +134,7 @@ import {
 import { rateLimitStart } from "../utils/rateLimit.js";
 import { createConcurrencyGuard } from "../utils/concurrencyGuard.js";
 import { acquireKeyedLock } from "../utils/keyedLock.js";
+import { withTimeout } from "../utils/timeout.js";
 import { inspectReadiness } from "../operations/readiness.js";
 
 const SUMMARY_RATE_LIMIT = { windowMs: 60_000, max: 10 };
@@ -899,11 +901,18 @@ export function attachRoutes(app) {
         const decoded = req.authenticatedUser;
         db = await getDb();
         const profile = await ensureUserProfile(db, decoded);
-        const result = await verifyAppleEvidenceForUser(db, {
-          uid: decoded.uid,
-          appAccountToken: profile.apple_app_account_token,
-          body: req.body,
-        });
+        const result = await withTimeout(
+          verifyAppleEvidenceForUser(db, {
+            uid: decoded.uid,
+            appAccountToken: profile.apple_app_account_token,
+            body: req.body,
+          }),
+          {
+            timeoutMs: APPLE_VERIFICATION_DEADLINE_MS,
+            code: "APPLE_UPSTREAM_TIMEOUT",
+            message: "Apple subscription verification timed out.",
+          }
+        );
         return res.json({
           acceptedTransactionIds: result.acceptedTransactionIds,
           rejected: result.rejected,
@@ -947,10 +956,16 @@ export function attachRoutes(app) {
         const decoded = req.authenticatedUser;
         db = await getDb();
         const profile = await ensureUserProfile(db, decoded);
-        await refreshAppleSubscriptionForUser(db, {
-          uid: decoded.uid,
-          appAccountToken: profile.apple_app_account_token,
-        });
+        await withTimeout(
+          refreshAppleSubscriptionForUser(db, {
+            uid: decoded.uid,
+          }),
+          {
+            timeoutMs: APPLE_VERIFICATION_DEADLINE_MS,
+            code: "APPLE_UPSTREAM_TIMEOUT",
+            message: "Apple subscription refresh timed out.",
+          }
+        );
         return res.json({ session: await buildSession(db, decoded, { profile }) });
       } catch (error) {
         if (error instanceof TermsAcceptanceRequiredError) {
@@ -1642,6 +1657,13 @@ function sendAppleSignInError(res, error, logContext) {
 
 function sendAppleSubscriptionError(res, error, logContext) {
   logErrorMetadata(logContext, error);
+  if (error?.code === "APPLE_UPSTREAM_TIMEOUT") {
+    return res.status(504).json({
+      code: error.code,
+      error: error.message,
+      retryable: true,
+    });
+  }
   if (error instanceof AppleSubscriptionOwnershipError) {
     return res.status(409).json({ code: error.code, error: error.message });
   }

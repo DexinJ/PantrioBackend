@@ -385,6 +385,20 @@ export const ALLOWED_MODELS_AUTHED = new Set(CHAT_MODELS_ALLOWED);
       String(process.env.ALLOW_UNVERIFIED_SUBSCRIPTIONS || "")
     );
 
+  // Sandbox-only recovery for a purchase whose original app account token no
+  // longer exists because the test account or database was recreated. This
+  // never applies to Production transactions.
+  export const APPLE_ALLOW_SANDBOX_ORPHAN_CLAIM =
+    /^(1|true|yes)$/i.test(
+      String(process.env.APPLE_ALLOW_SANDBOX_ORPHAN_CLAIM || "").trim()
+    );
+
+  export const APPLE_SIGNATURE_TIMEOUT_MS = 5_000;
+
+  // Remain below the iOS client's 20-second request timeout so a route always
+  // releases its concurrency slot before the client aborts.
+  export const APPLE_VERIFICATION_DEADLINE_MS = 18_000;
+
   // WS rate limits (per minute)
   export const START_LIMIT_AUTHED = { windowMs: 60_000, max: 12 };
   export const START_LIMIT_TRIAL = { windowMs: 60_000, max: 5 };

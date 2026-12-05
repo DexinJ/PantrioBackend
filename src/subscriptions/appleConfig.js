@@ -2,18 +2,19 @@ import fs from "node:fs";
 import { createPrivateKey } from "node:crypto";
 
 import {
-  AppStoreServerAPIClient,
   Environment,
   SignedDataVerifier,
 } from "@apple/app-store-server-library";
 
 import { getPublicAppleProducts } from "./planCatalog.js";
+import { AbortableAppStoreServerAPIClient } from "./abortableAppStoreServerAPIClient.js";
 import { parseNodeEnvironment } from "../config/runtimeConfig.js";
 
 const SUPPORTED_ENVIRONMENTS = new Set([
   Environment.PRODUCTION,
   Environment.SANDBOX,
 ]);
+const APPLE_API_REQUEST_TIMEOUT_MS = 8_000;
 
 function splitCsv(value) {
   return String(value || "")
@@ -160,7 +161,7 @@ export function createAppleRuntime({
   env = process.env,
   readFileSync = fs.readFileSync,
   Verifier = SignedDataVerifier,
-  ApiClient = AppStoreServerAPIClient,
+  ApiClient = AbortableAppStoreServerAPIClient,
 } = {}) {
   const summary = getAppleConfigurationSummary(env);
   if (!summary.enabled) {
@@ -211,7 +212,9 @@ export function createAppleRuntime({
     );
     apiClients.set(
       environment,
-      new ApiClient(privateKey, keyId, issuerId, bundleId, environment)
+      new ApiClient(privateKey, keyId, issuerId, bundleId, environment, {
+        requestTimeoutMs: APPLE_API_REQUEST_TIMEOUT_MS,
+      })
     );
   }
 
