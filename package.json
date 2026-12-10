@@ -7,6 +7,8 @@
     "test": "node --test --test-concurrency=4",
     "test:unit": "node --test --test-concurrency=4",
     "dev": "nodemon src/server.js",
+    "data:purge-launch": "node scripts/purge-launch-data.mjs",
+    "env:prepare-launch": "node scripts/prepare-launch-env.mjs",
     "start": "node src/server.js"
   },
   "repository": {
